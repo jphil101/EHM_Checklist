@@ -70,6 +70,7 @@
         <header class="text-center mb-8">
             <h1 class="text-4xl font-bold text-gray-900">Your Syncable Checklist</h1>
             <p class="text-gray-600 mt-2">Now synced to: <strong id="checklist-name-display" class="select-all"></strong></p>
+            <p id="sync-error" role="alert" class="text-red-600 text-sm mt-2 hidden"></p>
         </header>
 
         <main id="main-content">
@@ -129,6 +130,29 @@
         let localTasks = [];
         let unsubscribeTasks = null;
         let pendingFocusTaskId = null;
+        const completingIds = new Set(); // ticked, still playing the completion animation
+
+        function showSyncError(err) {
+            console.error('Sync error:', err);
+            const el = document.getElementById('sync-error');
+            el.textContent = "Changes aren't syncing right now. Check your connection and reload the page.";
+            el.classList.remove('hidden');
+        }
+
+        // Saving a title on blur redraws the list. If that happens between mouse-down and mouse-up,
+        // the browser drops the click that caused the blur, so hold redraws until the click is done.
+        let pointerIsDown = false, renderQueued = false, pointerTimer;
+        function releasePointer() {
+            clearTimeout(pointerTimer);
+            pointerIsDown = false;
+            if (renderQueued) { renderQueued = false; renderTasks(); }
+        }
+        document.addEventListener('pointerdown', () => {
+            pointerIsDown = true;
+            clearTimeout(pointerTimer);
+            pointerTimer = setTimeout(releasePointer, 1000); // pointerup can go missing (native dropdowns)
+        }, true);
+        ['pointerup', 'pointercancel'].forEach(type => document.addEventListener(type, () => setTimeout(releasePointer, 0), true));
 
         function escapeHtml(str) {
             return String(str ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -218,8 +242,9 @@
                 const today = new Date();
                 localTasks = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }))
                     .filter(task => task.status === 'ongoing' || (task.status === 'completed' && isSameDay(task.completedAt, today)));
+                document.getElementById('sync-error').classList.add('hidden');
                 renderTasks();
-            });
+            }, showSyncError);
         }
         
         function toggleSection(header, container) { header.classList.toggle('collapsed'); container.classList.toggle('hidden'); }
@@ -228,6 +253,7 @@
             const ongoingList = document.getElementById('ongoing-tasks-list');
             const completedList = document.getElementById('completed-tasks-list');
             if(!ongoingList || !completedList) return;
+            if (pointerIsDown) { renderQueued = true; return; }
 
             // Remember an in-progress title edit so a remote update doesn't wipe what the user is typing
             const active = document.activeElement;
@@ -269,11 +295,11 @@
 
         function createTaskElement(task) {
             const li = document.createElement('li');
-            li.className = `task-item task-row p-3 bg-white rounded-lg shadow-sm ${task.status === 'completed' ? 'opacity-70' : ''}`;
+            li.className = `task-item task-row p-3 bg-white rounded-lg shadow-sm ${task.status === 'completed' ? 'opacity-70' : ''} ${completingIds.has(task.id) ? 'completing' : ''}`;
             li.dataset.id = task.id;
             const priority = priorityMatrix[`${task.urgency}-${task.impact}`] || { text: 'N/A', color: 'text-gray-500' };
             li.innerHTML = `
-                <input type="checkbox" ${task.status === 'completed' ? 'checked' : ''} aria-label="Mark task complete" class="area-chk h-5 w-5 rounded border-gray-300 text-blue-600 cursor-pointer">
+                <input type="checkbox" ${task.status === 'completed' || completingIds.has(task.id) ? 'checked' : ''} aria-label="Mark task complete" class="area-chk h-5 w-5 rounded border-gray-300 text-blue-600 cursor-pointer">
                 <div class="area-urg"><select aria-label="Urgency" class="urgency-select w-full bg-gray-50 border-gray-300 text-sm rounded-lg p-1.5" data-field="urgency"><option value="1" ${task.urgency == 1 ? 'selected' : ''}>High</option><option value="2" ${task.urgency == 2 ? 'selected' : ''}>Medium</option><option value="3" ${task.urgency == 3 ? 'selected' : ''}>Low</option></select></div>
                 <div class="area-imp"><select aria-label="Impact" class="impact-select w-full bg-gray-50 border-gray-300 text-sm rounded-lg p-1.5" data-field="impact"><option value="1" ${task.impact == 1 ? 'selected' : ''}>High</option><option value="2" ${task.impact == 2 ? 'selected' : ''}>Medium</option><option value="3" ${task.impact == 3 ? 'selected' : ''}>Low</option></select></div>
                 <div class="area-pri priority-display font-semibold text-center ${priority.color}">${priority.text}</div>
@@ -302,13 +328,17 @@
         async function handleToggleComplete(taskId, isCompleted) {
             const taskRef = doc(tasksCollectionRef, taskId);
             if (isCompleted) {
-                const taskElement = document.querySelector(`li[data-id='${taskId}']`);
-                if (taskElement) {
-                    if (audioReady) { await Tone.start(); synth.triggerAttackRelease("E5", "16n"); }
-                    taskElement.classList.add('completing');
-                    taskElement.addEventListener('animationend', () => { updateDoc(taskRef, { status: 'completed', completedAt: new Date().toISOString() }); }, { once: true });
-                }
-            } else { await updateDoc(taskRef, { status: 'ongoing', completedAt: null }); }
+                if (audioReady) Tone.start().then(() => synth.triggerAttackRelease("E5", "16n")).catch(() => {});
+                completingIds.add(taskId);
+                document.querySelector(`li[data-id='${taskId}']`)?.classList.add('completing');
+                // Timed rather than on 'animationend': a synced update may redraw the row before that fires
+                setTimeout(() => {
+                    if (!completingIds.delete(taskId)) return; // unticked again in the meantime
+                    updateDoc(taskRef, { status: 'completed', completedAt: new Date().toISOString() }).catch(showSyncError);
+                }, 600);
+            } else if (completingIds.delete(taskId)) {
+                renderTasks();
+            } else { await updateDoc(taskRef, { status: 'ongoing', completedAt: null }).catch(showSyncError); }
         }
 
         async function handleUpdateTask(taskId, field, value) {
@@ -319,7 +349,7 @@
                 const newImpact = field === 'impact' ? value : task.impact;
                 updateData.priority = priorityMatrix[`${newUrgency}-${newImpact}`]?.text || 'N/A';
             }
-            await updateDoc(doc(tasksCollectionRef, taskId), updateData);
+            await updateDoc(doc(tasksCollectionRef, taskId), updateData).catch(showSyncError);
         }
 
         async function handleDeleteTask(taskId) {
@@ -344,7 +374,8 @@
                 }
                 
                 try {
-                    const batch = writeBatch(db);
+                    let batch = writeBatch(db);
+                    const batches = [batch];
                     let imported = 0;
                     lines.forEach((line, i) => {
                         // First column is the title; a quoted first column may contain commas.
@@ -352,6 +383,7 @@
                         const title = (m ? m[1].replace(/""/g, '"') : line.split(',')[0]).trim();
                         if (i === 0 && /^(task\s*)?(title|name|task)s?$/i.test(title)) return; // header row
                         if (title) {
+                            if (imported && imported % 500 === 0) batches.push(batch = writeBatch(db)); // Firestore allows 500 writes per batch
                             imported++;
                             const newDocRef = doc(tasksCollectionRef);
                             batch.set(newDocRef, {
@@ -365,7 +397,7 @@
                             });
                         }
                     });
-                    await batch.commit();
+                    for (const b of batches) await b.commit();
                     importStatus.textContent = imported ? `Successfully imported ${imported} task${imported === 1 ? '' : 's'}!` : 'No task titles found in the first column.';
                 } catch (error) {
                     console.error("Error importing tasks: ", error);
